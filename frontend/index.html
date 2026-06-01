@@ -24,9 +24,35 @@
 
         <!-- Main Card -->
         <main class="glass-card">
-            <div class="input-section">
-                <label for="exam-name" class="floating-label">Exam Name</label>
-                <input type="text" id="exam-name" placeholder="e.g. SI Pre 2026" required>
+            <div class="inputs-grid">
+                <div class="input-section" style="grid-column: span 2;">
+                    <label for="exam-name" class="floating-label">Exam Name</label>
+                    <input type="text" id="exam-name" placeholder="e.g. SI Pre 2026" required>
+                </div>
+                <div class="input-section">
+                    <label for="test-type" class="floating-label">Test Type</label>
+                    <input type="text" id="test-type" placeholder="e.g. Daily Test" value="Daily Test" required>
+                </div>
+                <div class="input-section">
+                    <label for="exam-date" class="floating-label">Exam Date</label>
+                    <input type="date" id="exam-date" required>
+                </div>
+                <div class="input-section">
+                    <label for="subject" class="floating-label">Subject</label>
+                    <input type="text" id="subject" placeholder="e.g. Rajasthan History" required>
+                </div>
+                <div class="input-section">
+                    <label for="topic" class="floating-label">Topic</label>
+                    <input type="text" id="topic" placeholder="e.g. 1857 Revolution" required>
+                </div>
+                <div class="input-section">
+                    <label for="total-questions" class="floating-label">Total Questions</label>
+                    <input type="number" id="total-questions" placeholder="e.g. 100" min="1" required>
+                </div>
+                <div class="input-section">
+                    <label for="total-marks" class="floating-label">Total Marks</label>
+                    <input type="number" id="total-marks" placeholder="e.g. 200" min="1" required>
+                </div>
             </div>
 
             <div class="upload-area" id="drop-zone">
