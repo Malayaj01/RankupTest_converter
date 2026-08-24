@@ -148,6 +148,87 @@ def split_explanation(text):
     return [s]
 
 
+# Lead-out phrases that close a statement-list question ("...of the above, which
+# is correct?"). Extend this tuple if a paper uses a wording that is not here.
+QUESTION_TAIL_HINTS = (
+    u'उपर्युक्त', u'उपरोक्त', u'उपर्यक्त',
+    u'सही कूट', u'सही युग्म', u'सही उत्तर', u'गलत कथन', u'कूट है',
+    u'इनमें से कौन', u'इनमे से कौन', u'निम्न में से कौन',
+    u'Which of the above', u'How many of the above',
+    u'Select the correct', u'Choose the correct',
+)
+
+# A statement marker inside question text: "1)", "(1)" or "1.".
+# The lookbehind keeps it from firing on things glued to a word, a longer number
+# or a range - so "1985", "2006-07", "(1-5)" and "10.41" are all left alone.
+_QNUM_RE = re.compile(u'(?<![0-9A-Za-z\u0900-\u097F,./-])'
+                      u'\(?(?P<n>\d{1,2})(?P<close>[).])(?!\d)')
+
+
+def _split_tail(text):
+    """Peel a trailing lead-out phrase off the last statement."""
+    cut = None
+    for hint in QUESTION_TAIL_HINTS:
+        pos = text.find(hint)
+        while pos > 0:
+            if text[pos - 1].isspace() and (cut is None or pos < cut):
+                cut = pos
+                break
+            pos = text.find(hint, pos + 1)
+    if cut is None:
+        return text, ''
+    return text[:cut].strip(), text[cut:].strip()
+
+
+def split_question(text):
+    """
+    Structure a question into stem + numbered statement lines + trailing lead-out.
+
+    Returns {'stem': str, 'points': [{'label', 'text'}], 'tail': str}.
+
+    'points' is empty unless the question really carries an embedded numbered
+    list, in which case 'stem' holds the whole question and it renders exactly
+    as it always did. The list is only accepted when the markers run 1, 2, 3...
+    in order, which keeps stray digits from being mistaken for a marker.
+
+    The author's own numbers are preserved, never regenerated - the options
+    refer back to them.
+    """
+    if text is None:
+        return {'stem': '', 'points': [], 'tail': ''}
+    if not isinstance(text, str):
+        if pd.isna(text):
+            return {'stem': '', 'points': [], 'tail': ''}
+        text = str(text)
+
+    # Collapse Alt+Enter breaks and runs of spaces; the markers drive the layout
+    flat = ' '.join(l.strip() for l in text.splitlines() if l.strip())
+    flat = re.sub(u'\s+', ' ', flat).strip()
+    if not flat:
+        return {'stem': '', 'points': [], 'tail': ''}
+
+    marks = list(_QNUM_RE.finditer(flat))
+    sequential = (len(marks) >= 2
+                  and all(int(m.group('n')) == i + 1 for i, m in enumerate(marks)))
+    if not sequential:
+        return {'stem': flat, 'points': [], 'tail': ''}
+
+    stem = flat[:marks[0].start()].strip()
+    points = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(flat)
+        body = flat[m.end():end].strip()
+        points.append({'label': m.group('n') + m.group('close'), 'text': body})
+
+    tail = ''
+    if points:
+        points[-1]['text'], tail = _split_tail(points[-1]['text'])
+        if not points[-1]['text']:
+            points.pop()
+
+    return {'stem': stem, 'points': points, 'tail': tail}
+
+
 def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily Test', subject='', topic='', exam_date='', total_questions='', total_marks=''):
     # HTML Template
     template = """
@@ -442,6 +523,21 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
             }
             
             .q-text { font-weight: bold; margin-bottom: 5px; }
+
+            /* Numbered statements embedded in the question */
+            .q-statements {
+                font-weight: bold;
+                margin: 0 0 5px 14px;
+            }
+            .q-statement {
+                display: flex;
+                align-items: flex-start;
+                gap: 6px;
+                margin-bottom: 2px;
+                break-inside: avoid;
+            }
+            .q-stmt-num { flex-shrink: 0; }
+            .q-tail { font-weight: bold; margin-bottom: 5px; }
             
             .options {
                 margin-left: 20px;
@@ -611,7 +707,20 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
                         <div class="two-column-layout">
                             {% for row in questions %}
                             <div class="question-block">
-                                <div class="q-text">{{ loop.index }}. {{ row.question }}</div>
+                                <div class="q-text">{{ loop.index }}. {{ row.question_parts.stem }}</div>
+                                {% if row.question_parts.points %}
+                                <div class="q-statements">
+                                    {% for pt in row.question_parts.points %}
+                                    <div class="q-statement">
+                                        <span class="q-stmt-num">{{ pt.label }}</span>
+                                        <span class="q-stmt-text">{{ pt.text }}</span>
+                                    </div>
+                                    {% endfor %}
+                                </div>
+                                {% endif %}
+                                {% if row.question_parts.tail %}
+                                <div class="q-tail">{{ row.question_parts.tail }}</div>
+                                {% endif %}
                                 <div class="options">
                                     <div class="option">A) {{ row.optionA }}</div>
                                     <div class="option">B) {{ row.optionB }}</div>
@@ -667,6 +776,7 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         # Split the explanation into bullet points (added after the NaN pass
         # so it is not mutating the dict mid-iteration)
         r['explanation_points'] = split_explanation(r.get('explanation', ''))
+        r['question_parts'] = split_question(r.get('question', ''))
     
     # Watermark logic
     watermark_path = os.path.join(base_dir, 'watermark.png')
