@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import pandas as pd
 from flask import Flask, request, send_file, jsonify, render_template_string
@@ -56,6 +57,96 @@ def find_chrome_binary():
             return path
     
     return None
+
+# Glyphs that unambiguously mark the start of a bullet point
+BULLET_GLYPHS = u'•●▪‣∙◦·➤➢▶✓✔☑'
+
+# A leading list marker on one point: "1." "2)" "(3)" "(i)" / "•" "-" "*"
+_LEADING_GLYPH_RE = re.compile(u'^[\s\-–—*' + re.escape(BULLET_GLYPHS) + u']+')
+_LEADING_NUM_RE = re.compile(u'^\(\s*(?:\d{1,2}|[ivxIVX]{1,5})\s*[.)\]]\s*'
+                             u'|^(?:\d{1,2}|[ivxIVX]{1,5})\s*[.)]\s+')
+
+# Separators already present inside a single-line cell
+_INLINE_GLYPH_RE = re.compile(u'[' + re.escape(BULLET_GLYPHS) + u']+')
+_INLINE_NUM_RE = re.compile(u'(?<![^\s।.;:])\(?\s*\d{1,2}\s*[.)]\s+')
+
+# Sentence end: Hindi danda, or Latin . ? !
+_SENTENCE_RE = re.compile(u'(?<=[।?!])\s+|(?<=\.)\s+')
+
+
+def _clean_point(text):
+    """Strip any leading list marker (glyph, dash or numbering) off one point."""
+    p = text.strip()
+    p = _LEADING_GLYPH_RE.sub('', p, count=1)
+    p = _LEADING_NUM_RE.sub('', p, count=1)
+    return p.strip()
+
+
+# Characters that legitimately end a point
+SENTENCE_ENDS = u'।.?!'
+
+
+def _merge_fragments(points):
+    """Fold stray fragments back into the previous point.
+
+    A fragment is stray if it carries no letters/digits at all, or is a bare
+    stub with no sentence end. Short Devanagari words are kept as-is.
+    """
+    merged = []
+    for p in points:
+        stray = ((not any(ch.isalnum() for ch in p))
+                 or (len(p) < 3 and p[-1] not in SENTENCE_ENDS))
+        if merged and stray:
+            merged[-1] = (merged[-1] + ' ' + p).strip()
+        else:
+            merged.append(p)
+    return merged
+
+
+def split_explanation(text):
+    """
+    Break one explanation cell into individual points for bullet rendering.
+
+    Precedence, so however the cell was typed is respected:
+      1. explicit line breaks (Alt+Enter in Excel)
+      2. bullet glyphs or numbering already typed into the text
+      3. sentence boundaries (Hindi danda, or . ? !)
+
+    A single-sentence explanation simply comes back as one point.
+    """
+    if text is None:
+        return []
+    if not isinstance(text, str):
+        if pd.isna(text):
+            return []
+        text = str(text)
+
+    raw = str(text).strip()
+    if not raw:
+        return []
+
+    # 1. Line breaks (Alt+Enter) - the author's own separation wins.
+    # splitlines() covers CRLF / CR / LF without needing escapes.
+    lines = [l for l in (_clean_point(l) for l in raw.splitlines()) if l]
+    if not lines:
+        return []
+    if len(lines) > 1:
+        return _merge_fragments(lines)
+    s = lines[0]
+
+    # 2. Markers already in the text
+    for pattern in (_INLINE_GLYPH_RE, _INLINE_NUM_RE):
+        parts = [p for p in (_clean_point(p) for p in pattern.split(s)) if p]
+        if len(parts) > 1:
+            return _merge_fragments(parts)
+
+    # 3. Fall back to sentences
+    sentences = [p for p in (_clean_point(p) for p in _SENTENCE_RE.split(s)) if p]
+    if len(sentences) > 1:
+        return _merge_fragments(sentences)
+
+    return [s]
+
 
 def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily Test', subject='', topic='', exam_date='', total_questions='', total_marks=''):
     # HTML Template
@@ -363,8 +454,42 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
                 margin-top: 20px;
             }
             
-            .ans-item { margin-bottom: 10px; }
-            .explanation { font-style: italic; color: #333; margin-left: 10px; }
+            .ans-item { margin-bottom: 12px; break-inside: avoid; }
+
+            /* Explanation Points */
+            .explanation { margin: 5px 0 0 12px; }
+            .exp-label {
+                font-weight: bold;
+                font-size: 13px;
+                color: #004D20;
+                margin-bottom: 4px;
+            }
+            .exp-list {
+                margin: 0;
+                padding: 0;
+                list-style: none;
+            }
+            .exp-list li {
+                display: flex;
+                align-items: flex-start;
+                gap: 8px;
+                margin-bottom: 4px;
+                break-inside: avoid;
+            }
+            .exp-list li:last-child { margin-bottom: 0; }
+            .exp-icon {
+                color: #059669;
+                font-weight: bold;
+                font-size: 13px;
+                line-height: 1.55;
+                flex-shrink: 0;
+            }
+            .exp-text {
+                font-style: italic;
+                color: #333;
+                font-size: 13px;
+                line-height: 1.55;
+            }
             
             h1 { text-align: center; margin-bottom: 5px; }
             .meta { text-align: center; margin-bottom: 20px; font-size: 12px; color: #555; }
@@ -503,8 +628,18 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
                             {% for row in questions %}
                             <div class="ans-item">
                                 <b>Q{{ loop.index }}:</b> {{ row.correctAnswer }}
-                                {% if row.explanation %}
-                                <div class="explanation">Exp: {{ row.explanation }}</div>
+                                {% if row.explanation_points %}
+                                <div class="explanation">
+                                    <div class="exp-label">Exp:</div>
+                                    <ul class="exp-list">
+                                        {% for point in row.explanation_points %}
+                                        <li>
+                                            <span class="exp-icon">✓</span>
+                                            <span class="exp-text">{{ point }}</span>
+                                        </li>
+                                        {% endfor %}
+                                    </ul>
+                                </div>
                                 {% endif %}
                             </div>
                             {% endfor %}
@@ -529,6 +664,9 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         for k, v in r.items():
             if pd.isna(v):
                 r[k] = ""
+        # Split the explanation into bullet points (added after the NaN pass
+        # so it is not mutating the dict mid-iteration)
+        r['explanation_points'] = split_explanation(r.get('explanation', ''))
     
     # Watermark logic
     watermark_path = os.path.join(base_dir, 'watermark.png')
