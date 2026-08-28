@@ -24,4 +24,8 @@ COPY frontend/ ./frontend/
 EXPOSE 10000
 
 # ---- Start with Gunicorn ----
-CMD ["gunicorn", "--chdir", "backend", "app:app", "--bind", "0.0.0.0:10000", "--workers", "2", "--timeout", "120"]
+# One worker only: each conversion spawns a Chromium tree that peaks around
+# 0.7 GB, so two workers can exceed the container memory cap. --timeout must
+# stay above CHROME_TIMEOUT in app.py or gunicorn kills the request first.
+# Shell form so ${PORT} is expanded, keeping the image portable.
+CMD ["sh", "-c", "gunicorn --chdir backend app:app --bind 0.0.0.0:${PORT:-10000} --workers 1 --timeout 180"]

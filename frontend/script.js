@@ -46,6 +46,38 @@ fileInput.addEventListener('change', () => {
     if (fileInput.files.length) handleFile(fileInput.files[0]);
 });
 
+// Describe a failed response without assuming it carries JSON.
+// The server sends JSON errors, but a proxy timeout, an oversized upload or a
+// dropped connection can return HTML or nothing at all - and calling
+// response.json() on those throws "Unexpected end of JSON input", hiding the
+// real problem.
+async function describeError(response) {
+    const status = `HTTP ${response.status}${response.statusText ? ' ' + response.statusText : ''}`;
+
+    if (response.status === 413) {
+        return 'File too large. The maximum upload size is 5 MB.';
+    }
+
+    let body = '';
+    try {
+        body = (await response.text()).trim();
+    } catch (e) {
+        return `${status} (response body could not be read)`;
+    }
+
+    if (!body) {
+        return `${status} - empty response. The server may have timed out or restarted mid-request.`;
+    }
+
+    try {
+        const parsed = JSON.parse(body);
+        if (parsed && parsed.error) return parsed.error;
+    } catch (e) {
+        // Not JSON, most likely an HTML error page from a proxy.
+    }
+    return status;
+}
+
 async function handleFile(file) {
     // Validate File Type
     if (!file.name.endsWith('.xlsx')) {
@@ -88,8 +120,7 @@ async function handleFile(file) {
         });
 
         if (!response.ok) {
-            const err = await response.json();
-            throw new Error(err.error || 'Conversion failed');
+            throw new Error(await describeError(response));
         }
 
         const blob = await response.blob();
