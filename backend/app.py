@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import pathlib
 import pandas as pd
 from flask import Flask, request, send_file, jsonify, render_template_string
 from flask_cors import CORS
@@ -12,6 +13,11 @@ import traceback
 
 app = Flask(__name__, static_folder='../frontend', static_url_path='')
 CORS(app)
+
+# How long to give Chromium for one print job. A warm container needs ~4s;
+# a cold, CPU-throttled one can need far longer, so this is generous.
+# Keep it below the gunicorn --timeout in the Dockerfile.
+CHROME_TIMEOUT = int(os.environ.get('CHROME_TIMEOUT', '120'))
 
 # Limit upload size to 5 MB
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
@@ -148,85 +154,45 @@ def split_explanation(text):
     return [s]
 
 
-# Lead-out phrases that close a statement-list question ("...of the above, which
-# is correct?"). Extend this tuple if a paper uses a wording that is not here.
-QUESTION_TAIL_HINTS = (
-    u'उपर्युक्त', u'उपरोक्त', u'उपर्यक्त',
-    u'सही कूट', u'सही युग्म', u'सही उत्तर', u'गलत कथन', u'कूट है',
-    u'इनमें से कौन', u'इनमे से कौन', u'निम्न में से कौन',
-    u'Which of the above', u'How many of the above',
-    u'Select the correct', u'Choose the correct',
-)
-
-# A statement marker inside question text: "1)", "(1)" or "1.".
-# The lookbehind keeps it from firing on things glued to a word, a longer number
-# or a range - so "1985", "2006-07", "(1-5)" and "10.41" are all left alone.
-_QNUM_RE = re.compile(u'(?<![0-9A-Za-z\u0900-\u097F,./-])'
-                      u'\(?(?P<n>\d{1,2})(?P<close>[).])(?!\d)')
-
-
-def _split_tail(text):
-    """Peel a trailing lead-out phrase off the last statement."""
-    cut = None
-    for hint in QUESTION_TAIL_HINTS:
-        pos = text.find(hint)
-        while pos > 0:
-            if text[pos - 1].isspace() and (cut is None or pos < cut):
-                cut = pos
-                break
-            pos = text.find(hint, pos + 1)
-    if cut is None:
-        return text, ''
-    return text[:cut].strip(), text[cut:].strip()
+# A line that opens with a list marker gets indented in the PDF. This is purely
+# cosmetic - the line's text is never altered, so a statutory reference like
+# "A.अनुच्छेद-163(1)" reaches the page exactly as the author typed it.
+_LINE_MARKER_RE = re.compile(u'^\(?(?:\d{1,2}|[A-Za-z])[).]'
+                             u'|^[' + re.escape(BULLET_GLYPHS) + u']')
 
 
 def split_question(text):
     """
-    Structure a question into stem + numbered statement lines + trailing lead-out.
+    Lay a question out using the line breaks the author typed in Excel.
 
-    Returns {'stem': str, 'points': [{'label', 'text'}], 'tail': str}.
+    Returns {'stem': str, 'lines': [{'text', 'indent'}]}.
 
-    'points' is empty unless the question really carries an embedded numbered
-    list, in which case 'stem' holds the whole question and it renders exactly
-    as it always did. The list is only accepted when the markers run 1, 2, 3...
-    in order, which keeps stray digits from being mistaken for a marker.
+    The first line is the question stem; every later line is rendered on its
+    own line, verbatim. Blank lines are dropped so double line breaks do not
+    open gaps. A cell written as one continuous run has no extra lines and
+    renders as a paragraph, exactly as before.
 
-    The author's own numbers are preserved, never regenerated - the options
-    refer back to them.
+    Nothing here parses or rewrites the text: the author's formatting is the
+    source of truth, which is why numbering conventions (1) / A. / (i) all
+    work and why embedded references can never be mistaken for list markers.
     """
     if text is None:
-        return {'stem': '', 'points': [], 'tail': ''}
+        return {'stem': '', 'lines': []}
     if not isinstance(text, str):
         if pd.isna(text):
-            return {'stem': '', 'points': [], 'tail': ''}
+            return {'stem': '', 'lines': []}
         text = str(text)
 
-    # Collapse Alt+Enter breaks and runs of spaces; the markers drive the layout
-    flat = ' '.join(l.strip() for l in text.splitlines() if l.strip())
-    flat = re.sub(u'\s+', ' ', flat).strip()
-    if not flat:
-        return {'stem': '', 'points': [], 'tail': ''}
+    lines = [re.sub(u'[ \t]+', ' ', l).strip() for l in text.splitlines()]
+    lines = [l for l in lines if l]
+    if not lines:
+        return {'stem': '', 'lines': []}
 
-    marks = list(_QNUM_RE.finditer(flat))
-    sequential = (len(marks) >= 2
-                  and all(int(m.group('n')) == i + 1 for i, m in enumerate(marks)))
-    if not sequential:
-        return {'stem': flat, 'points': [], 'tail': ''}
-
-    stem = flat[:marks[0].start()].strip()
-    points = []
-    for i, m in enumerate(marks):
-        end = marks[i + 1].start() if i + 1 < len(marks) else len(flat)
-        body = flat[m.end():end].strip()
-        points.append({'label': m.group('n') + m.group('close'), 'text': body})
-
-    tail = ''
-    if points:
-        points[-1]['text'], tail = _split_tail(points[-1]['text'])
-        if not points[-1]['text']:
-            points.pop()
-
-    return {'stem': stem, 'points': points, 'tail': tail}
+    return {
+        'stem': lines[0],
+        'lines': [{'text': l, 'indent': bool(_LINE_MARKER_RE.match(l))}
+                  for l in lines[1:]],
+    }
 
 
 def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily Test', subject='', topic='', exam_date='', total_questions='', total_marks=''):
@@ -524,20 +490,16 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
             
             .q-text { font-weight: bold; margin-bottom: 5px; }
 
-            /* Numbered statements embedded in the question */
-            .q-statements {
+            /* Extra lines the author typed into the question cell */
+            .q-lines {
                 font-weight: bold;
-                margin: 0 0 5px 14px;
+                margin-bottom: 5px;
             }
-            .q-statement {
-                display: flex;
-                align-items: flex-start;
-                gap: 6px;
+            .q-line {
                 margin-bottom: 2px;
                 break-inside: avoid;
             }
-            .q-stmt-num { flex-shrink: 0; }
-            .q-tail { font-weight: bold; margin-bottom: 5px; }
+            .q-line-indent { margin-left: 14px; }
             
             .options {
                 margin-left: 20px;
@@ -708,18 +670,12 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
                             {% for row in questions %}
                             <div class="question-block">
                                 <div class="q-text">{{ loop.index }}. {{ row.question_parts.stem }}</div>
-                                {% if row.question_parts.points %}
-                                <div class="q-statements">
-                                    {% for pt in row.question_parts.points %}
-                                    <div class="q-statement">
-                                        <span class="q-stmt-num">{{ pt.label }}</span>
-                                        <span class="q-stmt-text">{{ pt.text }}</span>
-                                    </div>
+                                {% if row.question_parts.lines %}
+                                <div class="q-lines">
+                                    {% for ln in row.question_parts.lines %}
+                                    <div class="q-line{% if ln.indent %} q-line-indent{% endif %}">{{ ln.text }}</div>
                                     {% endfor %}
                                 </div>
-                                {% endif %}
-                                {% if row.question_parts.tail %}
-                                <div class="q-tail">{{ row.question_parts.tail }}</div>
                                 {% endif %}
                                 <div class="options">
                                     <div class="option">A) {{ row.optionA }}</div>
@@ -810,7 +766,9 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         raise Exception("Chrome/Chromium not found. Please install Chrome or Chromium to generate PDFs.")
         
     # Convert path to a proper file URI
-    html_file_url = f"file:///{html_file.replace(os.sep, '/')}"
+    # pathlib gets the slash count right on both Linux and Windows;
+    # hand-building "file:///" + an absolute POSIX path yields file:////tmp/...
+    html_file_url = pathlib.Path(html_file).resolve().as_uri()
     
     # Create a temporary user data dir to isolate this browser instance
     user_data_dir = tempfile.mkdtemp(prefix="chrome_temp_")
@@ -831,6 +789,10 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         '--disable-component-update',
         '--disable-dev-shm-usage',       # Important for Docker (shared memory)
         '--disable-software-rasterizer',
+        '--no-zygote',                   # fewer helper processes
+        '--renderer-process-limit=1',    # one renderer is all a print job needs
+        '--disable-breakpad',
+        '--disable-crash-reporter',
         f'--user-data-dir={user_data_dir}',
         f'--print-to-pdf={output_path}',
         html_file_url
@@ -840,7 +802,7 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         creation_flags = 0x08000000 if os.name == 'nt' else 0
         result = subprocess.run(
             cmd, capture_output=True, text=True,
-            creationflags=creation_flags, timeout=60
+            creationflags=creation_flags, timeout=CHROME_TIMEOUT
         )
         
         # Browser may delegate the print job asynchronously — poll for the PDF
