@@ -798,39 +798,47 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         '--renderer-process-limit=1',    # one renderer is all a print job needs
         '--disable-breakpad',
         '--disable-crash-reporter',
-        # Render's free plan caps the container at 512 MB and OOM-kills it.
-        # Keep Chromium's GPU/network services in-process and cap the JS heap
-        # so a print job fits under that limit.
+        f'--user-data-dir={user_data_dir}',
+        f'--print-to-pdf={output_path}',
+        html_file_url
+    ]
+    # Render's free plan caps the container at 512 MB and OOM-kills it.
+    # Keep Chromium's GPU/network services in-process and cap the JS heap
+    # so a print job fits under that limit. (--single-process crashes the
+    # print job on both Windows and Render's Chromium, so it is not used.)
+    lean_flags = [
         '--in-process-gpu',
         '--enable-features=NetworkServiceInProcess',
         '--disable-features=site-per-process,Translate,MediaRouter,OptimizationHints',
         '--js-flags=--max-old-space-size=128',
         '--disk-cache-size=1',
         '--media-cache-size=1',
-        f'--user-data-dir={user_data_dir}',
-        f'--print-to-pdf={output_path}',
-        html_file_url
     ]
-    if os.name != 'nt':
-        # One process instead of browser + renderer: the biggest saving.
-        # Linux Chromium only; desktop Chrome on Windows prints nothing with it.
-        cmd.insert(1, '--single-process')
-    
+    # Try the lean command first; if it yields no PDF, fall back to the
+    # plain command that is known to work.
+    attempts = [cmd[:-1] + lean_flags + cmd[-1:], cmd]
+
     try:
-        result = _run_chrome(cmd)
-        
-        # Browser may delegate the print job asynchronously — poll for the PDF
-        max_wait = 15  # seconds
-        poll_interval = 0.5
-        waited = 0
-        while waited < max_wait:
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        for attempt in attempts:
+            result = _run_chrome(attempt)
+
+            # Browser may delegate the print job asynchronously — poll for the PDF.
+            # A non-zero exit means it crashed, so there is nothing to wait for.
+            max_wait = 15 if result.returncode == 0 else 0  # seconds
+            poll_interval = 0.5
+            waited = 0
+            while waited < max_wait:
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                    break
+                time.sleep(poll_interval)
+                waited += poll_interval
+
+            pdf_size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
+            if pdf_size > 0:
                 break
-            time.sleep(poll_interval)
-            waited += poll_interval
-        
-        pdf_size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
-        
+            print(f"Chromium produced no PDF (exit {result.returncode}); "
+                  f"{'retrying with plain flags' if attempt is not cmd else 'giving up'}", flush=True)
+
         if pdf_size == 0:
             err_msg = result.stderr or result.stdout or "No output from Chrome/Chromium"
             raise Exception(f"PDF generation failed. Browser output: {err_msg}")
