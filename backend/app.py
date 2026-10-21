@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import shutil
 import io
+import gc
+import signal
 import traceback
 
 app = Flask(__name__, static_folder='../frontend', static_url_path='')
@@ -760,7 +762,10 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
     fd, html_file = tempfile.mkstemp(suffix=".html")
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         f.write(html_content)
-        
+    # Hand the memory back before Chromium starts; every MB counts at 512 MB.
+    del html_content, records
+    gc.collect()
+
     chrome_bin = find_chrome_binary()
     if not chrome_bin:
         raise Exception("Chrome/Chromium not found. Please install Chrome or Chromium to generate PDFs.")
@@ -793,17 +798,26 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
         '--renderer-process-limit=1',    # one renderer is all a print job needs
         '--disable-breakpad',
         '--disable-crash-reporter',
+        # Render's free plan caps the container at 512 MB and OOM-kills it.
+        # Keep Chromium's GPU/network services in-process and cap the JS heap
+        # so a print job fits under that limit.
+        '--in-process-gpu',
+        '--enable-features=NetworkServiceInProcess',
+        '--disable-features=site-per-process,Translate,MediaRouter,OptimizationHints',
+        '--js-flags=--max-old-space-size=128',
+        '--disk-cache-size=1',
+        '--media-cache-size=1',
         f'--user-data-dir={user_data_dir}',
         f'--print-to-pdf={output_path}',
         html_file_url
     ]
+    if os.name != 'nt':
+        # One process instead of browser + renderer: the biggest saving.
+        # Linux Chromium only; desktop Chrome on Windows prints nothing with it.
+        cmd.insert(1, '--single-process')
     
     try:
-        creation_flags = 0x08000000 if os.name == 'nt' else 0
-        result = subprocess.run(
-            cmd, capture_output=True, text=True,
-            creationflags=creation_flags, timeout=CHROME_TIMEOUT
-        )
+        result = _run_chrome(cmd)
         
         # Browser may delegate the print job asynchronously — poll for the PDF
         max_wait = 15  # seconds
@@ -827,6 +841,30 @@ def generate_html_pdf(df, output_path, exam_name='Exam Name', test_type='Daily T
             shutil.rmtree(user_data_dir, ignore_errors=True)
         except Exception:
             pass
+
+def _run_chrome(cmd):
+    """Run Chromium and, on timeout, kill its whole process tree.
+
+    subprocess.run's timeout only kills the parent; orphaned Chromium
+    children would keep holding memory until the container is OOM-killed.
+    """
+    if os.name == 'nt':
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, creationflags=0x08000000)
+    else:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=CHROME_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                           capture_output=True, creationflags=0x08000000)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 @app.route('/convert', methods=['POST'])
 def convert_to_pdf():
