@@ -1,8 +1,16 @@
 const dropZone = document.getElementById('drop-zone');
 const fileInput = document.getElementById('file-input');
-const browseLink = document.querySelector('.browse-link'); // Changed from ID to class
-const statusDiv = document.getElementById('status-message'); // Changed ID
+const browseLink = document.querySelector('.browse-link');
+const statusDiv = document.getElementById('status-message');
 const examNameInput = document.getElementById('exam-name');
+
+// Pre-fill today's date
+document.addEventListener('DOMContentLoaded', () => {
+    const dateInput = document.getElementById('exam-date');
+    if (dateInput) {
+        dateInput.value = new Date().toISOString().split('T')[0];
+    }
+});
 
 // Drag and drop handlers
 dropZone.addEventListener('dragover', (e) => {
@@ -38,6 +46,38 @@ fileInput.addEventListener('change', () => {
     if (fileInput.files.length) handleFile(fileInput.files[0]);
 });
 
+// Describe a failed response without assuming it carries JSON.
+// The server sends JSON errors, but a proxy timeout, an oversized upload or a
+// dropped connection can return HTML or nothing at all - and calling
+// response.json() on those throws "Unexpected end of JSON input", hiding the
+// real problem.
+async function describeError(response) {
+    const status = `HTTP ${response.status}${response.statusText ? ' ' + response.statusText : ''}`;
+
+    if (response.status === 413) {
+        return 'File too large. The maximum upload size is 5 MB.';
+    }
+
+    let body = '';
+    try {
+        body = (await response.text()).trim();
+    } catch (e) {
+        return `${status} (response body could not be read)`;
+    }
+
+    if (!body) {
+        return `${status} - empty response. The server may have timed out or restarted mid-request.`;
+    }
+
+    try {
+        const parsed = JSON.parse(body);
+        if (parsed && parsed.error) return parsed.error;
+    } catch (e) {
+        // Not JSON, most likely an HTML error page from a proxy.
+    }
+    return status;
+}
+
 async function handleFile(file) {
     // Validate File Type
     if (!file.name.endsWith('.xlsx')) {
@@ -45,11 +85,18 @@ async function handleFile(file) {
         return;
     }
 
-    // Validate Exam Name
-    const examName = examNameInput.value.trim();
-    if (!examName) {
-        showStatus('Please enter an Exam Name first.', 'error');
-        examNameInput.focus();
+    // Extract all input values
+    const examName = document.getElementById('exam-name').value.trim();
+    const testType = document.getElementById('test-type').value.trim();
+    const examDate = document.getElementById('exam-date').value;
+    const subject = document.getElementById('subject').value.trim();
+    const topic = document.getElementById('topic').value.trim();
+    const totalQuestions = document.getElementById('total-questions').value.trim();
+    const totalMarks = document.getElementById('total-marks').value.trim();
+
+    // Validate all inputs are provided
+    if (!examName || !testType || !examDate || !subject || !topic || !totalQuestions || !totalMarks) {
+        showStatus('Please fill in all metadata fields first.', 'error');
         return;
     }
 
@@ -58,6 +105,12 @@ async function handleFile(file) {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('exam_name', examName);
+    formData.append('test_type', testType);
+    formData.append('exam_date', examDate);
+    formData.append('subject', subject);
+    formData.append('topic', topic);
+    formData.append('total_questions', totalQuestions);
+    formData.append('total_marks', totalMarks);
 
     try {
         // Use relative path so it works on localhost AND ngrok
@@ -67,8 +120,7 @@ async function handleFile(file) {
         });
 
         if (!response.ok) {
-            const err = await response.json();
-            throw new Error(err.error || 'Conversion failed');
+            throw new Error(await describeError(response));
         }
 
         const blob = await response.blob();
